@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -63,6 +64,24 @@ func TestByteBufferWriteTo(t *testing.T) {
 			t.Fatalf("unexpected string written %q. Expecting %q", s, expectedS)
 		}
 		w.Reset()
+	}
+}
+
+// Tests compare structs with byte buffers inside, such as fasthttp requests, via
+// reflect.DeepEqual. Only the contents may count there, and not how many times
+// a buffer has been put to a pool.
+func TestByteBufferDeepEqual(t *testing.T) {
+	expected := &ByteBuffer{B: []byte("foobar")}
+
+	var p Pool
+	bb := &ByteBuffer{}
+	for i := 0; i < 100; i++ {
+		bb.SetString("foobar")
+		if !reflect.DeepEqual(bb, expected) {
+			t.Fatalf("byte buffers with the same contents differ after %d Put calls: %#v. Expecting %#v", i, bb, expected)
+		}
+		p.Put(bb)
+		p.pool.Get() // keep using bb instead
 	}
 }
 

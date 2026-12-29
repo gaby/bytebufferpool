@@ -48,6 +48,58 @@ func TestPutRetention(t *testing.T) {
 	}
 }
 
+// Putting nil is a mistake of the caller. It must cause a panic, which the caller
+// may recover from, and must not crash the program.
+func TestPutNil(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("expecting a panic")
+		}
+	}()
+	var p Pool
+	p.Put(nil)
+}
+
+// Put records only one of 31 calls. No size may be favored, no matter how many
+// times a buffer is used before it is dropped, and in which order sizes repeat.
+func TestPutRecordsFairSample(t *testing.T) {
+	const calls = 31 * 1200 // too few for a calibration, which resets the counters
+
+	for _, usesPerBuffer := range []int{1, 3, 20, calls} {
+		for _, tt := range []struct {
+			sizes []int
+			small uint32
+			large uint32
+		}{
+			{[]int{100}, 1200, 0},
+			{[]int{100, 1000}, 600, 600},
+			{[]int{100, 100, 1000}, 800, 400},
+			{[]int{100, 100, 100, 1000}, 900, 300},
+		} {
+			var p Pool
+			var b *ByteBuffer
+			for i := 0; i < calls; i++ {
+				if i%usesPerBuffer == 0 {
+					b = &ByteBuffer{B: make([]byte, 1000)}
+				}
+				b.B = b.B[:tt.sizes[i%len(tt.sizes)]]
+				p.Put(b)
+				p.pool.Get() // keep using b instead
+			}
+			small, large := p.calls[1], p.calls[4] // up to 128 and up to 1024 bytes
+			if !isClose(small, tt.small) || !isClose(large, tt.large) {
+				t.Errorf("unexpected number of recorded calls for sizes=%d, usesPerBuffer=%d: %d small, %d large. Expecting about %d and %d",
+					tt.sizes, usesPerBuffer, small, large, tt.small, tt.large)
+			}
+		}
+	}
+}
+
+// isClose returns true if n is within 5% of expected.
+func isClose(n, expected uint32) bool {
+	return n*100 >= expected*95 && n*100 <= expected*105
+}
+
 // comesBack returns true if p hands out a byte buffer with the given length
 // and capacity again after the buffer has been put to p.
 //
@@ -98,6 +150,36 @@ func TestPoolCalibrate(t *testing.T) {
 			n = rand.Intn(15234)
 		}
 		testGetPut(t, n)
+	}
+}
+
+func TestPoolCalibratedSizes(t *testing.T) {
+	for _, tt := range []struct {
+		largePercent int // the share of 8000 byte payloads, the others have 100 bytes
+		defaultSize  uint32
+		maxSize      uint32
+	}{
+		{0, 128, 128},
+		{3, 128, 128},
+		{10, 128, 8192},
+		{40, 128, 8192},
+		{60, 8192, 8192},
+		{100, 8192, 8192},
+	} {
+		var p Pool
+		for i := 0; p.maxSize == 0; i++ {
+			n := 100
+			if i%100 < tt.largePercent {
+				n = 8000
+			}
+			bb := p.Get()
+			bb.B = resize(bb.B, n)
+			p.Put(bb)
+		}
+		if p.defaultSize != tt.defaultSize || p.maxSize != tt.maxSize {
+			t.Errorf("unexpected defaultSize=%d, maxSize=%d for %d%% of large payloads. Expecting %d and %d",
+				p.defaultSize, p.maxSize, tt.largePercent, tt.defaultSize, tt.maxSize)
+		}
 	}
 }
 

@@ -15,6 +15,15 @@ const (
 
 	calibrateCallsThreshold = 42000
 	maxPercentile           = 0.95
+
+	// Put records only one of sampleInterval calls, since a shared counter
+	// updated by every call is slow when many CPUs use the pool.
+	//
+	// The interval is prime to suit sizes that repeat in a cycle. With 32, for
+	// example, only the small ones or only the large ones might be recorded
+	// if they take turns.
+	sampleInterval            = 31
+	calibrateSamplesThreshold = calibrateCallsThreshold / sampleInterval
 )
 
 // Pool represents byte buffer pool.
@@ -38,6 +47,7 @@ type Pool struct {
 
 	calls       [steps]uint32
 	calibrating uint32
+	newBuffers  uint32
 }
 
 var defaultPool Pool
@@ -73,10 +83,10 @@ func Put(b *ByteBuffer) { defaultPool.Put(b) }
 //
 // The buffer mustn't be accessed after returning to the pool.
 func (p *Pool) Put(b *ByteBuffer) {
-	idx := index(len(b.B))
-
-	if atomic.AddUint32(&p.calls[idx], 1) > calibrateCallsThreshold {
-		p.calibrate()
+	n := b.untilSample()
+	*n--
+	if *n <= 0 {
+		p.sample(b)
 	}
 
 	// append may leave the buffer with more capacity than maxSize, even if the
@@ -86,6 +96,26 @@ func (p *Pool) Put(b *ByteBuffer) {
 	if maxSize == 0 || (len(b.B) <= maxSize && cap(b.B) <= 2*maxSize) {
 		b.Reset()
 		p.pool.Put(b)
+	}
+}
+
+// sample records the size of b if this Put call is the one to record.
+func (p *Pool) sample(b *ByteBuffer) {
+	n := b.untilSample()
+	if *n < 0 {
+		// This is the first Put call for b. New buffers start at different
+		// points of the interval, so that every call is equally likely to be
+		// recorded, even if its buffer is dropped soon after.
+		*n = int8(atomic.AddUint32(&p.newBuffers, 1) % sampleInterval)
+		if *n > 0 {
+			return
+		}
+	}
+	*n = sampleInterval
+
+	idx := index(len(b.B))
+	if atomic.AddUint32(&p.calls[idx], 1) > calibrateSamplesThreshold {
+		p.calibrate()
 	}
 }
 

@@ -1,6 +1,9 @@
 package bytebufferpool
 
-import "io"
+import (
+	"io"
+	"unsafe"
+)
 
 // ByteBuffer provides byte buffer, which can be used for minimizing
 // memory allocations.
@@ -13,7 +16,34 @@ type ByteBuffer struct {
 	// B is a byte buffer to use in append-like workloads.
 	// See example code for details.
 	B []byte
+
+	// The padding after this field holds the number returned by untilSample.
+	_ byte
 }
+
+// untilSample returns the number of Put calls left until the pool records the
+// size of b. It is zero before the first Put call, unless b was copied together
+// with something else in its padding. Put copes with any number.
+//
+// The number lives in the padding at the end of ByteBuffer. If it were a field,
+// then reflect.DeepEqual would tell apart buffers with the same contents.
+func (b *ByteBuffer) untilSample() *int8 {
+	// &b.B panics if b is nil, unlike arithmetic on b.
+	return (*int8)(unsafe.Pointer(uintptr(unsafe.Pointer(&b.B)) + untilSampleOffset))
+}
+
+// untilSampleOffset is the offset of the first byte after the fields.
+const untilSampleOffset = unsafe.Sizeof(ByteBuffer{}.B) + 1
+
+// That byte is padding, since the size of a struct is a multiple of its
+// alignment. This doesn't compile if the alignment is 1, i.e. without padding.
+var _ [unsafe.Alignof(ByteBuffer{}) - 2]struct{}
+
+// Nor does this compile if the fields change, which would move the padding.
+var _ = struct {
+	B []byte
+	_ byte
+}(ByteBuffer{})
 
 // Len returns the size of the byte buffer.
 func (b *ByteBuffer) Len() int {
