@@ -50,9 +50,23 @@ How to keep the size statistics without a contended atomic on every `Put`:
 | Sampling with `math/rand/v2` | 19.0 ns | 6.4 ns | 200 B | needs Go 1.22, slower on one core |
 | Per-P statistics in a second `sync.Pool` | 26.1 ns | 6.8 ns | 240 B | slowest on one core |
 
-The hidden field breaks only code outside the package that writes
-`ByteBuffer{data}` without naming the field. fasthttp, quicktemplate,
-fasttemplate and Fiber v2 and v3 all build with it.
+The hidden counter changes the struct, so two kinds of code outside the package
+no longer compile: `ByteBuffer{data}` without the field name, and conversions
+between `ByteBuffer` and a separately declared `struct{ B []byte }`. fasthttp,
+quicktemplate, fasttemplate and Fiber v2 and v3 have neither.
+
+Correction after review: the approved text said that only `ByteBuffer{data}`
+would break. A plain field would also have been visible to `reflect.DeepEqual`
+and go-cmp, so buffers with equal contents could differ. That made the `CopyTo`
+tests of older fasthttp versions, such as v1.55.0 and v1.75.0, fail now and then.
+The counter is therefore kept in the padding of the struct, which neither of
+them looks at.
+
+This takes `unsafe`, so the package can no longer be used in the Yaegi
+interpreter (Traefik plugins) or with GopherJS, and it refuses to compile for
+AVR with TinyGo, where the struct has no padding. If that matters more than
+speed on one core, sharded counters are the fallback: they change neither
+`ByteBuffer` nor where the package runs.
 
 ## Design
 
@@ -61,7 +75,13 @@ fasttemplate and Fiber v2 and v3 all build with it.
   lock on to repeating patterns: a goroutine alternating small and large buffers
   would register only one of them. A buffer's first sample falls at a staggered
   point of the interval, so short-lived buffers are counted as often as
-  long-lived ones. Calibration still covers about 42000 calls.
+  long-lived ones. Calibration still covers about 42000 calls. Sampling adds
+  some noise, so a size used by close to 5% of the calls may be left out in one
+  calibration and included in the next.
+- **Counter storage.** The counter is the byte after a blank byte field at the
+  end of `ByteBuffer`. That byte is always padding, because the size of a struct
+  is a multiple of its alignment. It is reached via `unsafe`, and the package does
+  not compile if the padding is missing or the fields change.
 - **Retention.** `Put` keeps a buffer if its capacity is within `maxSize`, or if
   its payload is and its capacity is at most twice `maxSize`. Requiring the
   payload to fit keeps outliers out of the pool.
