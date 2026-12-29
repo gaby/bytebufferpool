@@ -2,9 +2,27 @@ package bytebufferpool
 
 import (
 	"math/rand"
+	"reflect"
 	"testing"
 	"time"
 )
+
+// Get and Put read these fields all the time. If they share a cache line with
+// the counters, then every update of a counter slows down all the CPUs.
+func TestPoolLayout(t *testing.T) {
+	const cacheLineSize = 64
+
+	pool := reflect.TypeOf(&Pool{}).Elem()
+	calls, _ := pool.FieldByName("calls")
+	for _, name := range []string{"pool", "defaultSize", "maxSize"} {
+		f, _ := pool.FieldByName(name)
+		end := f.Offset + f.Type.Size()
+		if calls.Offset < end+cacheLineSize {
+			t.Errorf("%s ends at offset %d, which is less than %d bytes before calls at offset %d",
+				name, end, cacheLineSize, calls.Offset)
+		}
+	}
+}
 
 func TestIndex(t *testing.T) {
 	testIndex(t, 0, 0)

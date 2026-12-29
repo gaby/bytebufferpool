@@ -23,12 +23,21 @@ const (
 // Properly determined byte buffer types with their own pools may help reducing
 // memory waste.
 type Pool struct {
-	pool        sync.Pool
-	calls       [steps]uint64
-	calibrating uint64
+	// The sizes and counters are 32-bit, because 64-bit atomic operations
+	// panic on 32-bit platforms unless the field is aligned to 64 bits.
 
-	defaultSize uint64
-	maxSize     uint64
+	// Get and Put read these fields all the time.
+	pool        sync.Pool
+	defaultSize uint32
+	maxSize     uint32
+
+	// The fields below are updated while the pool is in use. Every update
+	// makes the other CPUs reload the whole cache line, so keep the fields
+	// above at least a cache line away.
+	_ [64]byte
+
+	calls       [steps]uint32
+	calibrating uint32
 }
 
 var defaultPool Pool
@@ -50,7 +59,7 @@ func (p *Pool) Get() *ByteBuffer {
 		return v.(*ByteBuffer)
 	}
 	return &ByteBuffer{
-		B: make([]byte, 0, atomic.LoadUint64(&p.defaultSize)),
+		B: make([]byte, 0, atomic.LoadUint32(&p.defaultSize)),
 	}
 }
 
@@ -66,11 +75,11 @@ func Put(b *ByteBuffer) { defaultPool.Put(b) }
 func (p *Pool) Put(b *ByteBuffer) {
 	idx := index(len(b.B))
 
-	if atomic.AddUint64(&p.calls[idx], 1) > calibrateCallsThreshold {
+	if atomic.AddUint32(&p.calls[idx], 1) > calibrateCallsThreshold {
 		p.calibrate()
 	}
 
-	maxSize := int(atomic.LoadUint64(&p.maxSize))
+	maxSize := int(atomic.LoadUint32(&p.maxSize))
 	if maxSize == 0 || cap(b.B) <= maxSize {
 		b.Reset()
 		p.pool.Put(b)
@@ -78,14 +87,14 @@ func (p *Pool) Put(b *ByteBuffer) {
 }
 
 func (p *Pool) calibrate() {
-	if !atomic.CompareAndSwapUint64(&p.calibrating, 0, 1) {
+	if !atomic.CompareAndSwapUint32(&p.calibrating, 0, 1) {
 		return
 	}
 
 	a := make(callSizes, 0, steps)
 	var callsSum uint64
 	for i := uint64(0); i < steps; i++ {
-		calls := atomic.SwapUint64(&p.calls[i], 0)
+		calls := uint64(atomic.SwapUint32(&p.calls[i], 0))
 		callsSum += calls
 		a = append(a, callSize{
 			calls: calls,
@@ -110,10 +119,10 @@ func (p *Pool) calibrate() {
 		}
 	}
 
-	atomic.StoreUint64(&p.defaultSize, defaultSize)
-	atomic.StoreUint64(&p.maxSize, maxSize)
+	atomic.StoreUint32(&p.defaultSize, uint32(defaultSize))
+	atomic.StoreUint32(&p.maxSize, uint32(maxSize))
 
-	atomic.StoreUint64(&p.calibrating, 0)
+	atomic.StoreUint32(&p.calibrating, 0)
 }
 
 type callSize struct {
