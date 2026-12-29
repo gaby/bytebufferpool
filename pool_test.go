@@ -25,6 +25,13 @@ func TestPoolLayout(t *testing.T) {
 	}
 }
 
+func TestGetDefaultSize(t *testing.T) {
+	p := Pool{defaultSize: 1024}
+	if n := cap(p.Get().B); n != 1024 {
+		t.Fatalf("unexpected capacity of a new byte buffer: %d. Expecting 1024", n)
+	}
+}
+
 func TestPutRetention(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
