@@ -79,8 +79,11 @@ func (p *Pool) Put(b *ByteBuffer) {
 		p.calibrate()
 	}
 
+	// append may leave the buffer with more capacity than maxSize, even if the
+	// data fits maxSize. Dropping the buffer would only make the next data of
+	// this size grow another one, so allow for the extra capacity.
 	maxSize := int(atomic.LoadUint32(&p.maxSize))
-	if maxSize == 0 || cap(b.B) <= maxSize {
+	if maxSize == 0 || (len(b.B) <= maxSize && cap(b.B) <= 2*maxSize) {
 		b.Reset()
 		p.pool.Put(b)
 	}

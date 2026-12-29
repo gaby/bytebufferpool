@@ -24,6 +24,49 @@ func TestPoolLayout(t *testing.T) {
 	}
 }
 
+func TestPutRetention(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		length   int
+		capacity int
+		kept     bool
+	}{
+		{"nil", 0, 0, true},
+		{"capacity within the limit", 100, 8192, true},
+		{"payload within the limit, grown by append", 8000, 9472, true},
+		{"payload at the limit, capacity at twice the limit", 8192, 16384, true},
+		{"capacity over twice the limit", 100, 16385, false},
+		{"payload over the limit", 8193, 9472, false},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			p := Pool{maxSize: 8192}
+			if kept := comesBack(&p, tt.length, tt.capacity); kept != tt.kept {
+				t.Fatalf("unexpected kept=%v for length=%d, capacity=%d. Expecting %v", kept, tt.length, tt.capacity, tt.kept)
+			}
+		})
+	}
+}
+
+// comesBack returns true if p hands out a byte buffer with the given length
+// and capacity again after the buffer has been put to p.
+//
+// It makes several attempts, since sync.Pool may drop any buffer. It drops
+// every fourth one on purpose under the race detector.
+func comesBack(p *Pool, length, capacity int) bool {
+	for i := 0; i < 20; i++ {
+		b := &ByteBuffer{}
+		if capacity > 0 {
+			b.B = make([]byte, length, capacity)
+		}
+		p.Put(b)
+		if p.Get() == b {
+			return true
+		}
+	}
+	return false
+}
+
 func TestIndex(t *testing.T) {
 	testIndex(t, 0, 0)
 	testIndex(t, 1, 0)
