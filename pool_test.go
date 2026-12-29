@@ -3,6 +3,7 @@ package bytebufferpool
 import (
 	"math/rand"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -180,6 +181,79 @@ func TestPoolCalibratedSizes(t *testing.T) {
 			t.Errorf("unexpected defaultSize=%d, maxSize=%d for %d%% of large payloads. Expecting %d and %d",
 				p.defaultSize, p.maxSize, tt.largePercent, tt.defaultSize, tt.maxSize)
 		}
+	}
+}
+
+// A goroutine may see that a counter has crossed the threshold, but get to
+// calibrate only after another goroutine has done so and reset the counters.
+func TestCalibrateAlreadyDone(t *testing.T) {
+	p := Pool{defaultSize: 1024, maxSize: 1024}
+	p.calls[1] = 3 // recorded after the counters have been reset
+
+	p.calibrate(4)
+
+	if p.defaultSize != 1024 || p.maxSize != 1024 {
+		t.Errorf("unexpected defaultSize=%d, maxSize=%d set from 3 calls. Expecting 1024 and 1024", p.defaultSize, p.maxSize)
+	}
+	if p.calls[1] != 3 {
+		t.Errorf("unexpected number of recorded calls: %d. Expecting 3", p.calls[1])
+	}
+	if p.calibrating != 0 {
+		t.Errorf("the pool cannot be calibrated any more")
+	}
+}
+
+func TestCalibrateDoesNotAllocate(t *testing.T) {
+	var p Pool
+	n := testing.AllocsPerRun(100, func() {
+		p.calls[4] = calibrateSamplesThreshold + 1
+		p.calibrate(4)
+	})
+	if n != 0 {
+		t.Fatalf("unexpected number of allocations per calibration: %v. Expecting 0", n)
+	}
+}
+
+func TestPoolDropsLargeBuffersOnceUnused(t *testing.T) {
+	var p Pool
+
+	getPutUntilCalibrated(&p, 8000)
+	if !comesBack(&p, 100, 9472) {
+		t.Fatalf("a buffer for 8000 bytes was dropped, while such payloads are common")
+	}
+
+	getPutUntilCalibrated(&p, 100)
+	if comesBack(&p, 100, 9472) {
+		t.Fatalf("a buffer for 8000 bytes was kept, while all the payloads have 100 bytes")
+	}
+}
+
+func TestPoolCalibrateConcurrent(t *testing.T) {
+	var p Pool
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			getPutUntilCalibrated(&p, 1000)
+		}()
+	}
+	wg.Wait()
+
+	if p.defaultSize != 1024 || p.maxSize != 1024 {
+		t.Fatalf("unexpected defaultSize=%d, maxSize=%d. Expecting 1024 and 1024", p.defaultSize, p.maxSize)
+	}
+}
+
+// getPutUntilCalibrated uses p for payloads of n bytes, until its sizes depend
+// only on them. This takes two calibrations, since the first one may include
+// calls recorded before. The third round is a margin: under the race detector
+// sync.Pool drops buffers at random, so the number of recorded calls varies.
+func getPutUntilCalibrated(p *Pool, n int) {
+	for i := 0; i < 3*calibrateCallsThreshold; i++ {
+		bb := p.Get()
+		bb.B = resize(bb.B, n)
+		p.Put(bb)
 	}
 }
 

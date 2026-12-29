@@ -1,7 +1,6 @@
 package bytebufferpool
 
 import (
-	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -115,66 +114,60 @@ func (p *Pool) sample(b *ByteBuffer) {
 
 	idx := index(len(b.B))
 	if atomic.AddUint32(&p.calls[idx], 1) > calibrateSamplesThreshold {
-		p.calibrate()
+		p.calibrate(idx)
 	}
 }
 
-func (p *Pool) calibrate() {
+// calibrate updates the sizes used by Get and Put after the number of recorded
+// calls for the size with the given index has crossed the threshold.
+func (p *Pool) calibrate(idx int) {
 	if !atomic.CompareAndSwapUint32(&p.calibrating, 0, 1) {
 		return
 	}
 
-	a := make(callSizes, 0, steps)
-	var callsSum uint64
-	for i := uint64(0); i < steps; i++ {
-		calls := uint64(atomic.SwapUint32(&p.calls[i], 0))
-		callsSum += calls
-		a = append(a, callSize{
-			calls: calls,
-			size:  minSize << i,
-		})
+	// Another goroutine may have calibrated the pool since the caller saw the
+	// threshold crossed. The few calls recorded since then say nothing yet.
+	if atomic.LoadUint32(&p.calls[idx]) > calibrateSamplesThreshold {
+		p.updateSizes()
 	}
-	sort.Sort(a)
 
-	defaultSize := a[0].size
-	maxSize := defaultSize
+	atomic.StoreUint32(&p.calibrating, 0)
+}
 
-	maxSum := uint64(float64(callsSum) * maxPercentile)
+func (p *Pool) updateSizes() {
+	var calls [steps]uint32
+	var callsSum uint32
+	for i := range calls {
+		calls[i] = atomic.SwapUint32(&p.calls[i], 0)
+		callsSum += calls[i]
+	}
+
+	// Go from the most to the least used size until maxPercentile of the calls
+	// are covered. The first size is the default one.
+	var defaultSize, maxSize uint32
+	maxSum := uint32(float64(callsSum) * maxPercentile)
 	callsSum = 0
-	for i := 0; i < steps; i++ {
-		if callsSum > maxSum {
-			break
+	for i := 0; i < steps && callsSum <= maxSum; i++ {
+		idx := 0
+		for j := range calls {
+			if calls[j] > calls[idx] {
+				idx = j
+			}
 		}
-		callsSum += a[i].calls
-		size := a[i].size
+		callsSum += calls[idx]
+		calls[idx] = 0
+
+		size := uint32(minSize) << uint(idx)
+		if i == 0 {
+			defaultSize = size
+		}
 		if size > maxSize {
 			maxSize = size
 		}
 	}
 
-	atomic.StoreUint32(&p.defaultSize, uint32(defaultSize))
-	atomic.StoreUint32(&p.maxSize, uint32(maxSize))
-
-	atomic.StoreUint32(&p.calibrating, 0)
-}
-
-type callSize struct {
-	calls uint64
-	size  uint64
-}
-
-type callSizes []callSize
-
-func (ci callSizes) Len() int {
-	return len(ci)
-}
-
-func (ci callSizes) Less(i, j int) bool {
-	return ci[i].calls > ci[j].calls
-}
-
-func (ci callSizes) Swap(i, j int) {
-	ci[i], ci[j] = ci[j], ci[i]
+	atomic.StoreUint32(&p.defaultSize, defaultSize)
+	atomic.StoreUint32(&p.maxSize, maxSize)
 }
 
 func index(n int) int {
